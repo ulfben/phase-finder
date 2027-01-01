@@ -36,7 +36,7 @@ jobs:
           # The minimum here and in hacs.json go together.
           - name: tests (minimum)
             python: "3.13"
-            packages: "pytest-homeassistant-custom-component==0.13.272 'pycares<5'"
+            packages: "ruff pytest-homeassistant-custom-component==0.13.272 'pycares<5'"
           - name: tests (latest)
             python: "3.14"
             packages: "-r requirements_test.txt"
