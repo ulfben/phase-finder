@@ -170,8 +170,12 @@ top, the phase entity is the power entity plus `_phase`:
 (40 W) and the time window compared around a step (±12 s). A shorter window needs meters that
 report more often.
 
-`tools/replay_sqlite.py` runs the analysis on a copy of (or read-only on) a recorder SQLite
-database outside Home Assistant, for experimenting with the parameters.
+`tools/replay_sqlite.py` runs the analysis on a recorder SQLite database outside Home Assistant,
+read-only, and prints the phase, confidence and votes for each load. Give it the database and
+the file from **Download diagnostics** (Settings → Devices & services → Phase Finder → ⋮); it
+needs nothing else. `--min-step` and `--window` replace the settings:
+
+    python tools/replay_sqlite.py home-assistant_v2.db diagnostics.json
 
 ## Current meters
 

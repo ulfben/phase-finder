@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import random
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 from custom_components.phase_finder import analysis as an
 
@@ -216,3 +222,112 @@ def test_conflicting_multi_phase_votes_are_not_certain() -> None:
     assert an.is_certain(an.verdict({"L1": 20, "L1+L2": 10}))
     # A multi-phase load is still certain.
     assert an.is_certain(an.verdict({"L1+L3": 20}))
+
+
+def test_replay_tool(tmp_path: Path) -> None:
+    db_path = tmp_path / "home-assistant_v2.db"
+    base = 1_700_000_000.0
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE states_meta (metadata_id INTEGER PRIMARY KEY, entity_id TEXT NOT NULL);
+        CREATE TABLE state_attributes (attributes_id INTEGER PRIMARY KEY, shared_attrs TEXT);
+        CREATE TABLE states (
+            state_id INTEGER PRIMARY KEY,
+            metadata_id INTEGER NOT NULL,
+            state TEXT,
+            attributes_id INTEGER,
+            last_updated_ts REAL
+        );
+        """
+    )
+    units = {
+        "sensor.grid_l1": "W",
+        "sensor.grid_l2": "W",
+        "sensor.grid_l3": "W",
+        "sensor.dishwasher_power": "kW",
+    }
+    meta: dict[str, int] = {}
+    attrs: dict[str, int] = {}
+    for entity_id, unit in units.items():
+        cur = conn.execute(
+            "INSERT INTO state_attributes (shared_attrs) VALUES (?)",
+            (json.dumps({"unit_of_measurement": unit}),),
+        )
+        attrs[entity_id] = cur.lastrowid
+        cur = conn.execute("INSERT INTO states_meta (entity_id) VALUES (?)", (entity_id,))
+        meta[entity_id] = cur.lastrowid
+    for tick in range(741):
+        t = base + tick * 5
+        on = (t - base) // 300 % 2 == 1
+        jitter = tick % 7
+        values = {
+            "sensor.grid_l1": 900 + jitter,
+            "sensor.grid_l2": 500 + (600 if on else 0) + jitter,
+            "sensor.grid_l3": 300 + jitter,
+            "sensor.dishwasher_power": 0.6 if on else 0.0,
+        }
+        for entity_id, value in values.items():
+            conn.execute(
+                "INSERT INTO states (metadata_id, state, attributes_id, last_updated_ts) "
+                "VALUES (?, ?, ?, ?)",
+                (meta[entity_id], str(value), attrs[entity_id], t),
+            )
+    conn.commit()
+    conn.close()
+
+    diagnostics = {
+        "options": {
+            "meters": [
+                {
+                    "name": "Meter",
+                    "l1": "sensor.grid_l1",
+                    "l2": "sensor.grid_l2",
+                    "l3": "sensor.grid_l3",
+                }
+            ],
+            "auto": False,
+            "min_step_w": 40,
+            "window_s": 12,
+        },
+        "active_loads": ["sensor.dishwasher_power"],
+        "state": {
+            "mappings": {},
+            "loads": {
+                "entity:sensor.dishwasher_power": {
+                    "entity_id": "sensor.dishwasher_power",
+                    "votes": {},
+                    "published": None,
+                }
+            },
+        },
+    }
+    diag_path = tmp_path / "diagnostics.json"
+    diag_path.write_text(json.dumps(diagnostics))
+    tool = Path(__file__).resolve().parent.parent / "tools" / "replay_sqlite.py"
+    pattern = (
+        r"sensor\.dishwasher_power\s+(\S+)\s+confidence=([0-9.]+)\s+votes=(\d+)"
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(tool), str(db_path), str(diag_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    match = re.search(pattern, result.stdout)
+    assert match is not None
+    assert match.group(1) == "L2"
+    assert float(match.group(2)) >= 0.8
+    assert int(match.group(3)) >= 10
+
+    result = subprocess.run(
+        [sys.executable, str(tool), str(db_path), str(diag_path), "--min-step", "1000"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    match = re.search(pattern, result.stdout)
+    assert match is not None
+    assert match.group(1) == "unknown"
+    assert int(match.group(3)) == 0
