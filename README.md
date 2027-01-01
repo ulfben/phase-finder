@@ -46,8 +46,9 @@ Loads that never switch (a network rack, a camera) have no steps, so their phase
 
 ## Installation
 
-**HACS**: add `https://github.com/ulfben/phase-finder` as a custom repository (type
-*Integration*), install **Phase Finder** and restart Home Assistant.
+**Marketplace** (HACS before Home Assistant 2026.11): add
+`https://github.com/ulfben/phase-finder` as a custom repository (type *Integration*), install
+**Phase Finder** and restart Home Assistant.
 
 **Manually**: copy `custom_components/phase_finder` into your `config/custom_components/` folder
 and restart Home Assistant.
