@@ -168,6 +168,16 @@ def find_loads(
     return sorted(e for e in chosen if e not in exclude and e not in taken)
 
 
+def _is_hardware(dev_reg: dr.DeviceRegistry, device_id: str) -> bool:
+    """Whether the device exists and is hardware, not a service."""
+    device = dev_reg.async_get(device_id)
+    # A child device (an outlet of a power strip) has no entry_type; its parent has.
+    # Home Assistant before 2026.9 has no child devices, hence getattr.
+    if parent_id := getattr(device, "parent_device_id", None):
+        device = dev_reg.async_get(parent_id)
+    return device is not None and device.entry_type is None
+
+
 def discover_loads(hass: HomeAssistant, meter_sensors: set[str]) -> list[str]:
     """Power sensors that look like a single load measured at a socket or circuit."""
     ent_reg = er.async_get(hass)
@@ -197,8 +207,7 @@ def discover_loads(hass: HomeAssistant, meter_sensors: set[str]) -> list[str]:
             continue
         if entity_id in meter_sensors or entry.device_id in meter_devices:
             continue
-        device = dev_reg.async_get(entry.device_id)
-        if device is None or device.entry_type is not None:  # a service, not hardware
+        if not _is_hardware(dev_reg, entry.device_id):
             continue
         candidates.append((entity_id, entry.device_id))
     return [e for e, d in candidates if per_device[d] <= MAX_POWER_SENSORS_PER_DEVICE]

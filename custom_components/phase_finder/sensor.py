@@ -52,18 +52,12 @@ async def async_setup_entry(
 
 
 def _remove_stale(hass: HomeAssistant, entry_id: str, keys: set[str]) -> None:
-    """Remove phase sensors of excluded or deleted loads, and stale device links."""
+    """Remove phase sensors of excluded or deleted loads."""
     ent_reg = er.async_get(hass)
     wanted = {f"{entry_id}_{key}" for key in keys} | {f"{entry_id}_last_run"}
     for reg in er.async_entries_for_config_entry(ent_reg, entry_id):
         if reg.domain == "sensor" and reg.unique_id not in wanted:
             ent_reg.async_remove(reg.entity_id)
-    # Older versions linked the phase sensors through DeviceInfo, which added this entry
-    # to the loads' devices. Only the service device should belong to it.
-    dev_reg = dr.async_get(hass)
-    for device in dr.async_entries_for_config_entry(dev_reg, entry_id):
-        if (DOMAIN, entry_id) not in device.identifiers:
-            dev_reg.async_update_device(device.id, remove_config_entry_id=entry_id)
 
 
 def _phase_sensors(
