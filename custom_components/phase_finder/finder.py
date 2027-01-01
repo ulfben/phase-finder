@@ -194,6 +194,10 @@ class PhaseFinder:
             return an.Term(entity_id, CURRENT_UNITS[unit] * volts, sign), True
         return an.Term(entity_id, POWER_UNITS.get(unit or "", 1.0), sign), False
 
+    def _load_scale(self, entity_id: str) -> float:
+        """The load reading's unit in watts: 1000 for kW, a million for MW."""
+        return POWER_UNITS.get(self._unit(entity_id) or "", 1.0)
+
     def meters(self) -> list[an.Meter]:
         """The configured meters, reference first. A meter's name is its L1 entity id."""
         meters: list[an.Meter] = []
@@ -445,11 +449,12 @@ class PhaseFinder:
         cross: dict[str, dict[str, int]] = {}
         samples: dict[str, int] = {}
         by_entity = {load.entity_id: key for key, load in loads.items()}
+        scales = {load.entity_id: self._load_scale(load.entity_id) for load in loads.values()}
         a = start
         while a < end:
             b = min(a + CHUNK_S, end)
             results, counts = await recorder.async_add_executor_job(
-                _analyse_chunk, self.hass, meters, list(by_entity), params, a, b, mappings
+                _analyse_chunk, self.hass, meters, list(by_entity), params, a, b, mappings, scales
             )
             for entity_id, result in results.items():
                 totals.setdefault(by_entity[entity_id], _Totals()).add(a, result)
@@ -526,12 +531,20 @@ def _analyse_chunk(
     start: float,
     end: float,
     mappings: Mapping[str, Mapping[str, str]],
+    scales: Mapping[str, float],
 ) -> tuple[dict[str, an.LoadResult], dict[str, int]]:
     """Read one chunk of history and vote. Runs in the recorder executor."""
     sources = set(loads)
     for meter in meters:
         sources |= meter.sources()
     data = fetch(hass, sources, start - PRE_S, end + params.window_s + 60.0)
+    # Loads report W, kW or MW; the analysis works in watts.
+    for entity_id, scale in scales.items():
+        if scale != 1.0 and (series := data.get(entity_id)) is not None:
+            data[entity_id] = an.Series(
+                (t, None if v is None else v * scale)
+                for t, v in zip(series.ts, series.values, strict=True)
+            )
     counts: dict[str, int] = {}
     for meter in meters:
         # A meter is as fresh as its slowest phase.

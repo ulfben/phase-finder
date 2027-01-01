@@ -17,23 +17,33 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 from custom_components.phase_finder.const import DOMAIN
 
 W = {"device_class": "power", "unit_of_measurement": "W", "state_class": "measurement"}
+KW = {"device_class": "power", "unit_of_measurement": "kW", "state_class": "measurement"}
 A = {"device_class": "current", "unit_of_measurement": "A", "state_class": "measurement"}
 METER = {"name": "Meter", "l1": "sensor.grid_l1", "l2": "sensor.grid_l2", "l3": "sensor.grid_l3"}
 
 
 async def _record_history(
-    hass: HomeAssistant, freezer: FrozenDateTimeFactory, amps: bool = False
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, amps: bool = False, kw: bool = False
 ) -> None:
     """Every 5 s a meter reading; the plug on L2 switches 600 W on and off.
 
-    With amps the meter reports current (W / 230) instead of power.
+    With amps the meter reports current (W / 230) instead of power. With kw the plug
+    reports its power in kW.
     """
     freezer.move_to(dt_util.utcnow() - timedelta(hours=3))
     plug_on = False
+    plug_attrs = KW if kw else W
     for tick in range(1200):
         if tick % 60 == 30:
             plug_on = not plug_on
-            hass.states.async_set("sensor.dishwasher_power", "600" if plug_on else "0", W)
+            if kw:
+                hass.states.async_set(
+                    "sensor.dishwasher_power", "0.6" if plug_on else "0", plug_attrs
+                )
+            else:
+                hass.states.async_set(
+                    "sensor.dishwasher_power", "600" if plug_on else "0", plug_attrs
+                )
         jitter = tick % 7
         base = {"l1": 900, "l2": 500 + (600 if plug_on else 0), "l3": 300}
         for phase, value in base.items():
@@ -111,6 +121,22 @@ async def test_current_meter(hass: HomeAssistant, freezer: FrozenDateTimeFactory
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.runtime_data.meters()[0].unsigned
+    await entry.runtime_data.async_run()
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "L2"
+
+
+async def test_load_in_kilowatts(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
+    """A load that reports kW is analysed in watts."""
+    hass.states.async_set("sensor.dishwasher_power", "0", KW)
+    await _record_history(hass, freezer, kw=True)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={"meters": [METER], "auto": False, "include": ["sensor.dishwasher_power"]},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
     await entry.runtime_data.async_run()
     await hass.async_block_till_done()
     assert hass.states.get("sensor.dishwasher_power_phase").state == "L2"
