@@ -15,6 +15,24 @@ Nobody needs to open the fuse box.
 the camera and the network rack never switch, so they have no phase yet. The screenshots show a
 demo house with simulated history.*
 
+## Requirements
+
+- Home Assistant 2025.8 or newer, with the recorder enabled (it is by default).
+- A 3-phase connection and a meter on the main fuse that reports **power per phase** (best)
+  or **current per phase** (a Tibber Pulse, many HAN/P1 readers): see [Current meters](#current-meters).
+- Power sensors (W or kW) on the loads you want to place: smart plugs, Shelly relays with power
+  metering, sub-meter channels...
+
+## Installation
+
+**Marketplace** (HACS before Home Assistant 2026.11): search for **Phase Finder**, install it and
+restart Home Assistant.
+
+**Manually**: copy `custom_components/phase_finder` into your `config/custom_components/` folder
+and restart Home Assistant.
+
+Then go to **Settings → Devices & services → Add integration → Phase Finder**.
+
 ## How it works
 
 When a plug's power jumps by, say, +2000 W, the phase it is wired to jumps by about 2000 W
@@ -41,24 +59,6 @@ reader, an inverter's grid meter, a Tibber Pulse, a clamp meter...).
   thread, and nothing is written to the database.
 
 Loads that never switch (a network rack, a camera) have no steps, so their phase stays unknown.
-
-## Requirements
-
-- Home Assistant 2025.8 or newer, with the recorder enabled (it is by default).
-- A 3-phase connection and a meter on the main fuse that reports **power per phase** (best)
-  or **current per phase** (a Tibber Pulse, many HAN/P1 readers): see [Current meters](#current-meters).
-- Power sensors (W or kW) on the loads you want to place: smart plugs, Shelly relays with power
-  metering, sub-meter channels...
-
-## Installation
-
-**Marketplace** (HACS before Home Assistant 2026.11): search for **Phase Finder**, install it and
-restart Home Assistant.
-
-**Manually**: copy `custom_components/phase_finder` into your `config/custom_components/` folder
-and restart Home Assistant.
-
-Then go to **Settings → Devices & services → Add integration → Phase Finder**.
 
 ## Setup
 
@@ -146,6 +146,9 @@ content: |
   {% endfor %}
 ```
 
+The totals are estimates: they include guessed phases, and a multi-phase load is split evenly
+between its phases.
+
 The phase with its guess marker, in an entities card:
 
 ```yaml
@@ -189,6 +192,17 @@ On the house this was developed in, a Tibber Pulse (current only, a reading ever
 11 of 16 known loads correctly and none wrongly, with half the votes a power meter gave. Use a
 power meter as the reference when you have one, and add the current meter as an extra meter if
 it reports more often.
+
+## Troubleshooting
+
+- **A load stays unknown.** It may never switch (see [How it works](#how-it-works)), its steps may
+  be smaller than the smallest step in [Tuning](#tuning), or the meter may report too seldom
+  around a step (see [Limitations](#limitations)). Check that both the load's power sensor and
+  the meter are recorded; the recorder can be set to exclude entities.
+- **A plug was moved.** Use `phase_finder.forget`, as described in
+  [Actions and events](#actions-and-events).
+- **What a run did.** See **Last analysis** in [Entities](#entities): few samples from a meter,
+  or no mapping learned for it, explains a load that stays unknown.
 
 ## Limitations
 
