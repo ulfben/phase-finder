@@ -140,16 +140,24 @@ class LoadState:
         )
 
 
-def _same_sensors(old: list[list[str | None]], new: list[list[str | None]]) -> bool:
-    """Whether two meter records are the same sensors in the same order.
+def _same_meter(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """Whether two meter records are the same sensors in the same order, read the same way.
 
     The registry ids decide, so a sensor picked again under a new name is the same. Without
     both ids the entity ids do: a sensor renamed in Home Assistant is missing from the
     registry under the name that is still configured here, and is no other meter.
     """
-    return all(
-        a[0] == b[0] if a[0] and b[0] else a[1] == b[1] for a, b in zip(old, new, strict=True)
+    return old["invert"] == new["invert"] and all(
+        a[0] == b[0] if a[0] and b[0] else a[1] == b[1]
+        for a, b in zip(old["sensors"], new["sensors"], strict=True)
     )
+
+
+def _keep_ids(old: dict[str, Any], new: dict[str, Any]) -> None:
+    """Keep the known registry ids of the same meter's sensors while they are missing from the
+    registry, to recognise a renamed sensor when its new name is picked."""
+    for a, b in zip(old["sensors"], new["sensors"], strict=True):
+        b[0] = b[0] or a[0]
 
 
 @dataclass
@@ -182,9 +190,9 @@ class PhaseFinder:
         self._lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self.loads: dict[str, LoadState] = {}
-        # The meters the saved data was made with, as _meter_sensors gives them.
-        self.reference: list[list[str | None]] | None = None
-        self.meter_sensors: dict[str, list[list[str | None]]] = {}
+        # The meters the saved data was made with, as _meter_record gives them.
+        self.reference: dict[str, Any] | None = None
+        self.other_meters: dict[str, dict[str, Any]] = {}
         self.cross: dict[str, dict[str, float]] = {}
         self.mappings: dict[str, dict[str, str]] = {}
         self.last_run: dict[str, Any] | None = None
@@ -254,14 +262,16 @@ class PhaseFinder:
                 return option.get(CONF_NAME) or name
         return name
 
-    def _meter_sensors(self, option: Mapping[str, Any]) -> list[list[str | None]]:
-        """A meter's phase sensors in L1-L2-L3 order, as [registry id or None, entity id]."""
+    def _meter_record(self, option: Mapping[str, Any]) -> dict[str, Any]:
+        """What decides a meter's readings: its direction and its import and export sensors in
+        L1-L2-L3 order, as [registry id or None, entity id or None]."""
         ent_reg = er.async_get(self.hass)
         sensors: list[list[str | None]] = []
-        for phase_field in PHASE_FIELDS:
-            entry = ent_reg.async_get(option[phase_field])
-            sensors.append([entry.id if entry else None, option[phase_field]])
-        return sensors
+        for key in (*PHASE_FIELDS, *EXPORT_FIELDS):
+            entity_id = option.get(key)
+            entry = ent_reg.async_get(entity_id) if entity_id else None
+            sensors.append([entry.id if entry else None, entity_id])
+        return {"invert": bool(option.get(CONF_INVERT)), "sensors": sensors}
 
     def _reconcile_meters(self) -> bool:
         """Check the meters the saved data was made with against the meters configured now.
@@ -271,34 +281,36 @@ class PhaseFinder:
         options = self.meter_options
         if not options:
             return False
-        reference = self._meter_sensors(options[0])
-        others = {option["l1"]: self._meter_sensors(option) for option in options[1:]}
+        reference = self._meter_record(options[0])
+        others = {option["l1"]: self._meter_record(option) for option in options[1:]}
         if self.reference is None:
             # Saved by 2027.1.3: it was made with the meters configured now. Don't reset.
-            self.reference, self.meter_sensors = reference, others
+            self.reference, self.other_meters = reference, others
             return True
-        if not _same_sensors(self.reference, reference):
-            # Another reference meter or phase order: all learned data used the old labels.
+        if not _same_meter(self.reference, reference):
+            # Another reference meter, or the same one read another way: everything learned
+            # came from the old readings, so the kept history is read again.
             for load in self.loads.values():
                 load.reset()
             self.cross, self.mappings, self.last_run = {}, {}, None
-            self.reference, self.meter_sensors = reference, others
+            self.reference, self.other_meters = reference, others
             return False
-        # Same reference. Keep an other meter's mapping and comparisons only if its three
-        # phase sensors, in order, are unchanged (a renamed entity keeps its registry id).
-        saved = self.meter_sensors
+        _keep_ids(self.reference, reference)
+        # Same reference. Keep an other meter's mapping and comparisons only if it is unchanged.
+        saved = self.other_meters
         mappings: dict[str, dict[str, str]] = {}
         cross: dict[str, dict[str, float]] = {}
-        for name, sensors in others.items():
-            old_name = next(
-                (old for old, was in saved.items() if _same_sensors(was, sensors)), None
-            )
-            if old_name is not None and old_name in self.mappings:
+        for name, record in others.items():
+            old_name = next((old for old, was in saved.items() if _same_meter(was, record)), None)
+            if old_name is None:
+                continue
+            _keep_ids(saved[old_name], record)
+            if old_name in self.mappings:
                 mappings[name] = self.mappings[old_name]
-            if old_name is not None and old_name in self.cross:
+            if old_name in self.cross:
                 cross[name] = self.cross[old_name]
         self.mappings, self.cross = mappings, cross
-        self.reference, self.meter_sensors = reference, others
+        self.reference, self.other_meters = reference, others
         return False
 
     def load_keys(self) -> dict[str, str]:
@@ -315,7 +327,7 @@ class PhaseFinder:
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         self.reference = data.get("reference")
-        self.meter_sensors = data.get("meters") or {}
+        self.other_meters = data.get("meters") or {}
         self.cross = data.get("cross") or {}
         self.mappings = data.get("mappings") or {}
         self.last_run = data.get("last_run")
@@ -663,7 +675,7 @@ class PhaseFinder:
     def as_dict(self) -> dict[str, Any]:
         return {
             "reference": self.reference,
-            "meters": self.meter_sensors,
+            "meters": self.other_meters,
             "cross": self.cross,
             "mappings": self.mappings,
             "last_run": self.last_run,
