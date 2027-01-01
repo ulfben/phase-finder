@@ -9,6 +9,12 @@ Knowing the phase helps you spread big loads across the main fuse, plan where to
 heater, and read your per-phase meter: "L3 is high because the dishwasher and the desk are on it".
 Nobody needs to open the fuse box.
 
+![A dashboard with a small phase label, such as L3, on every smart plug](https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/dashboard-plugs.png)
+
+*The phase of every plug, on an ordinary power dashboard (highlighted here). `L3?` is a first guess;
+the camera and the network rack never switch, so they have no phase yet. The screenshots show a
+demo house with simulated history.*
+
 ## How it works
 
 When a plug's power jumps by, say, +2000 W, the phase it is wired to jumps by about 2000 W
@@ -61,15 +67,22 @@ Then go to **Settings → Devices & services → Add integration → Phase Finde
    in the phase, such as `..._phase_l1/_l2/_l3`, with the export side subtracted when there is
    one). Pick the one on your main fuse whose L1/L2/L3 you trust, normally the utility meter's
    P1 port. You can also pick the sensors yourself.
+
+   <img alt="Setup: choosing the reference meter from the meters found" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-meter.png" width="480">
+
 2. **More meters** (optional). Add other meters on the main fuse that report more often, such
    as an inverter's grid meter. Not sub-meters that measure only part of the house.
+
+   <img alt="Setup: adding an inverter's grid meter as a second meter" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-more-meters.png" width="480">
+
 3. **Loads.** By default Phase Finder analyses every power sensor that looks like a single load
    (it skips meters, inverters, template and statistics sensors, totals and forecasts), including
    ones added later. You can add and exclude sensors.
 
+   <img alt="Setup: the list of loads found automatically" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-loads.png" width="480">
+
 The first analysis runs two minutes after setup, over the history the recorder keeps (at most
-the last 30 days). After
-that it runs weekly at 03:17 (the interval is in the options).
+the last 30 days). After that it runs weekly at 03:17 (the interval is in the options).
 
 ## Entities
 
@@ -84,6 +97,11 @@ of the power sensor plus `_phase` (`sensor.dishwasher_power` → `sensor.dishwas
 | `confidence` | 0–1. Two votes out of two gives 0.6; twenty out of twenty gives 0.91 |
 | `votes` | The (fading) vote count per phase |
 | `candidate` | Present when the current evidence points elsewhere than the state, but not clearly enough to change it yet |
+
+<img alt="A phase sensor: the state L3, its confidence and its votes" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/phase-sensor.png" width="480">
+
+If you rename a device and let Home Assistant update its entity ids, the phase sensor becomes
+`sensor.<device>_phase`. Rename it back if a dashboard looks for the `_power_phase` name.
 
 On the **Phase Finder** service device:
 
@@ -100,7 +118,32 @@ On the **Phase Finder** service device:
 - Event `phase_finder_phase_changed` (`entity_id`, `old_phase`, `new_phase`, `moved`) when a
   load's shown phase changes, for example to send a notification.
 
-## Dashboard example
+## Dashboard examples
+
+What is running on each phase right now, in a Markdown card. It finds the loads by itself:
+
+![A table with the running loads and the total power per phase](https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/dashboard-phases.png)
+
+```yaml
+type: markdown
+title: What is on each phase
+content: |
+  {% set ns = namespace(loads=[]) %}
+  {% for p in integration_entities('phase_finder') if state_attr(p, 'source_entity_id') %}
+  {% set src = state_attr(p, 'source_entity_id') %}
+  {% set name = device_attr(src, 'name_by_user') or device_attr(src, 'name') or state_attr(src, 'friendly_name') %}
+  {% set w = states(src) | float(0) * (1000 if state_attr(src, 'unit_of_measurement') == 'kW' else 1) %}
+  {% set ns.loads = ns.loads + [{'phase': states(p), 'name': name, 'w': w}] %}
+  {% endfor %}
+  | | On now | Power |
+  |:--|:--|--:|
+  {% for l in ['L1', 'L2', 'L3'] %}
+  {%- set on = ns.loads | selectattr('phase', 'search', l) | selectattr('w', 'gt', 5) | sort(attribute='w', reverse=true) | list %}
+  {%- set t = namespace(w=0) %}
+  {%- for d in on %}{% set t.w = t.w + d.w / (d.phase.split('+') | length) %}{% endfor -%}
+  | **{{ l }}** | {{ on | map(attribute='name') | join(', ') or '–' }} | **{{ t.w | round | int }} W** |
+  {% endfor %}
+```
 
 The phase with its guess marker, in an entities card:
 
@@ -113,7 +156,8 @@ entities:
     name: Dishwasher phase
 ```
 
-In a `custom:button-card` template, the phase entity is the power entity plus `_phase`:
+In a [button-card](https://github.com/custom-cards/button-card) template, as in the picture at the
+top, the phase entity is the power entity plus `_phase`:
 
 ```js
 [[[ const p = states[`${entity.entity_id}_phase`]; return p ? p.attributes.label : '?'; ]]]
