@@ -44,7 +44,7 @@ Loads that never switch (a network rack, a camera) have no steps, so their phase
 
 ## Requirements
 
-- Home Assistant 2025.1 or newer, with the recorder enabled (it is by default).
+- Home Assistant 2025.8 or newer, with the recorder enabled (it is by default).
 - A 3-phase connection and a meter on the main fuse that reports **power per phase** (best)
   or **current per phase** (a Tibber Pulse, many HAN/P1 readers): see [Current meters](#current-meters).
 - Power sensors (W or kW) on the loads you want to place: smart plugs, Shelly relays with power
@@ -52,9 +52,8 @@ Loads that never switch (a network rack, a camera) have no steps, so their phase
 
 ## Installation
 
-**Marketplace** (HACS before Home Assistant 2026.11): add
-`https://github.com/ulfben/phase-finder` as a custom repository (type *Integration*), install
-**Phase Finder** and restart Home Assistant.
+**Marketplace** (HACS before Home Assistant 2026.11): search for **Phase Finder**, install it and
+restart Home Assistant.
 
 **Manually**: copy `custom_components/phase_finder` into your `config/custom_components/` folder
 and restart Home Assistant.
