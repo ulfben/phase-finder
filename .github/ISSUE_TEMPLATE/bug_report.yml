@@ -1,0 +1,44 @@
+name: Bug report
+description: Something is wrong with Phase Finder.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what did Phase Finder do instead?
+    validations:
+      required: true
+  - type: input
+    id: ha_version
+    attributes:
+      label: Home Assistant version
+      placeholder: "2026.2.0"
+    validations:
+      required: true
+  - type: input
+    id: pf_version
+    attributes:
+      label: Phase Finder version
+      placeholder: "2027.1.4"
+    validations:
+      required: true
+  - type: textarea
+    id: meter
+    attributes:
+      label: Kind of meter
+      description: >-
+        What reports power per phase (a P1/DSMR reader, an inverter's grid meter, a clamp meter,
+        a Tibber Pulse...)? Does it report power or current, and how often?
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: >-
+        Settings → Devices & services → Phase Finder → ⋮ → Download diagnostics. The file
+        contains the names of the entities in your house and what Phase Finder learned about
+        them, so look through it before posting it.
+    validations:
+      required: false

@@ -7,6 +7,9 @@ on:
   schedule:
     - cron: "0 4 * * 1"
 
+permissions:
+  contents: read
+
 jobs:
   hassfest:
     runs-on: ubuntu-latest
@@ -24,15 +27,22 @@ jobs:
           category: integration
 
   tests:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # 3.14 gets a current Home Assistant; 3.13 stops at 2026.2 and covers older ones.
-        python: ["3.13", "3.14"]
+        include:
+          # The minimum here and in hacs.json go together.
+          - name: tests (minimum)
+            python: "3.13"
+            packages: "ruff pytest-homeassistant-custom-component==0.13.272 'pycares<5'"
+          - name: tests (latest)
+            python: "3.14"
+            packages: "-r requirements_test.txt"
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
-      - run: uv venv --python ${{ matrix.python }} && uv pip install -r requirements_test.txt
+      - run: uv venv --python ${{ matrix.python }} && uv pip install ${{ matrix.packages }}
       - run: uv run ruff check .
       - run: uv run pytest

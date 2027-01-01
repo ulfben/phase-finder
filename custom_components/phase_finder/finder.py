@@ -22,6 +22,7 @@ from homeassistant.helpers.storage import Store
 from . import analysis as an
 from .const import (
     CHUNK_S,
+    CONF_AUTO,
     CONF_EXCLUDE,
     CONF_HALF_LIFE_DAYS,
     CONF_INTERVAL_DAYS,
@@ -70,14 +71,27 @@ class LoadState:
     last_vote_ts: float | None = None
     # Raw vote counts per analysed period (a day), oldest first: [start_ts, votes].
     history: list[list[Any]] = field(default_factory=list)
+    # History before this moment has already been analysed for this load (None: all of it).
+    analysed_until: float | None = None
 
     @property
     def verdict(self) -> an.Verdict:
         return an.verdict(self.votes)
 
-    def forget(self) -> None:
+    def _clear(self) -> None:
         self.votes, self.history, self.published = {}, [], None
         self.steps, self.tested, self.last_vote_ts = 0.0, 0.0, None
+
+    def forget(self, now: float | None = None) -> None:
+        """Forget what was learned. `now` is when it was forgotten: nothing recorded
+        before that moment may vote for the load."""
+        self._clear()
+        self.analysed_until = time.time() if now is None else now
+
+    def reset(self) -> None:
+        """Forget everything, including where to resume, so the kept history is read again."""
+        self._clear()
+        self.analysed_until = None
 
     def update(
         self, buckets: list[tuple[float, dict[str, int]]], now: float, half_life: float
@@ -108,6 +122,7 @@ class LoadState:
             "tested": self.tested,
             "last_vote_ts": self.last_vote_ts,
             "history": self.history,
+            "analysed_until": self.analysed_until,
         }
 
     @classmethod
@@ -121,7 +136,20 @@ class LoadState:
             tested=float(data.get("tested") or 0),
             last_vote_ts=data.get("last_vote_ts"),
             history=[list(b) for b in data.get("history") or []],
+            analysed_until=data.get("analysed_until"),
         )
+
+
+def _same_sensors(old: list[list[str | None]], new: list[list[str | None]]) -> bool:
+    """Whether two meter records are the same sensors in the same order.
+
+    The registry ids decide, so a sensor picked again under a new name is the same. Without
+    both ids the entity ids do: a sensor renamed in Home Assistant is missing from the
+    registry under the name that is still configured here, and is no other meter.
+    """
+    return all(
+        a[0] == b[0] if a[0] and b[0] else a[1] == b[1] for a, b in zip(old, new, strict=True)
+    )
 
 
 @dataclass
@@ -154,11 +182,14 @@ class PhaseFinder:
         self._lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self.loads: dict[str, LoadState] = {}
-        self.analysed_until: float | None = None
+        # The meters the saved data was made with, as _meter_sensors gives them.
+        self.reference: list[list[str | None]] | None = None
+        self.meter_sensors: dict[str, list[list[str | None]]] = {}
         self.cross: dict[str, dict[str, float]] = {}
         self.mappings: dict[str, dict[str, str]] = {}
         self.last_run: dict[str, Any] | None = None
         self.running = False
+        self._stopped = False
         self._known_keys: set[str] = set()
         self._new_load_listeners: list[Callable[[list[LoadState]], None]] = []
 
@@ -194,6 +225,10 @@ class PhaseFinder:
             return an.Term(entity_id, CURRENT_UNITS[unit] * volts, sign), True
         return an.Term(entity_id, POWER_UNITS.get(unit or "", 1.0), sign), False
 
+    def _load_scale(self, entity_id: str) -> float:
+        """The load reading's unit in watts: 1000 for kW, a million for MW."""
+        return POWER_UNITS.get(self._unit(entity_id) or "", 1.0)
+
     def meters(self) -> list[an.Meter]:
         """The configured meters, reference first. A meter's name is its L1 entity id."""
         meters: list[an.Meter] = []
@@ -219,6 +254,53 @@ class PhaseFinder:
                 return option.get(CONF_NAME) or name
         return name
 
+    def _meter_sensors(self, option: Mapping[str, Any]) -> list[list[str | None]]:
+        """A meter's phase sensors in L1-L2-L3 order, as [registry id or None, entity id]."""
+        ent_reg = er.async_get(self.hass)
+        sensors: list[list[str | None]] = []
+        for phase_field in PHASE_FIELDS:
+            entry = ent_reg.async_get(option[phase_field])
+            sensors.append([entry.id if entry else None, option[phase_field]])
+        return sensors
+
+    def _reconcile_meters(self) -> bool:
+        """Check the meters the saved data was made with against the meters configured now.
+
+        Returns True if the data had no record of its meters, so the record needs saving.
+        """
+        options = self.meter_options
+        if not options:
+            return False
+        reference = self._meter_sensors(options[0])
+        others = {option["l1"]: self._meter_sensors(option) for option in options[1:]}
+        if self.reference is None:
+            # Saved by 2027.1.3: it was made with the meters configured now. Don't reset.
+            self.reference, self.meter_sensors = reference, others
+            return True
+        if not _same_sensors(self.reference, reference):
+            # Another reference meter or phase order: all learned data used the old labels.
+            for load in self.loads.values():
+                load.reset()
+            self.cross, self.mappings, self.last_run = {}, {}, None
+            self.reference, self.meter_sensors = reference, others
+            return False
+        # Same reference. Keep an other meter's mapping and comparisons only if its three
+        # phase sensors, in order, are unchanged (a renamed entity keeps its registry id).
+        saved = self.meter_sensors
+        mappings: dict[str, dict[str, str]] = {}
+        cross: dict[str, dict[str, float]] = {}
+        for name, sensors in others.items():
+            old_name = next(
+                (old for old, was in saved.items() if _same_sensors(was, sensors)), None
+            )
+            if old_name is not None and old_name in self.mappings:
+                mappings[name] = self.mappings[old_name]
+            if old_name is not None and old_name in self.cross:
+                cross[name] = self.cross[old_name]
+        self.mappings, self.cross = mappings, cross
+        self.reference, self.meter_sensors = reference, others
+        return False
+
     def load_keys(self) -> dict[str, str]:
         """entity_id -> storage key for the loads to analyse now."""
         ent_reg = er.async_get(self.hass)
@@ -232,12 +314,29 @@ class PhaseFinder:
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
-        self.analysed_until = data.get("analysed_until")
+        self.reference = data.get("reference")
+        self.meter_sensors = data.get("meters") or {}
         self.cross = data.get("cross") or {}
         self.mappings = data.get("mappings") or {}
         self.last_run = data.get("last_run")
-        self.loads = {k: LoadState.from_dict(k, v) for k, v in (data.get("loads") or {}).items()}
+        shared_until = data.get("analysed_until")  # 2027.1.3 and older
+        self.loads = {}
+        for key, raw in (data.get("loads") or {}).items():
+            load = LoadState.from_dict(key, raw)
+            if "analysed_until" not in raw:
+                # Saved by 2027.1.3, when every load shared one position. A load that
+                # reports kW or MW and has no steps was never analysed at all: read its
+                # history again, now in watts.
+                unit = self._unit(load.entity_id)
+                if unit in ("kW", "MW") and load.steps == 0:
+                    load.analysed_until = None
+                else:
+                    load.analysed_until = shared_until
+            self.loads[key] = load
         self.sync_loads()
+        if self._reconcile_meters():
+            # Now, not after the next run: the meter may be changed before that.
+            await self._async_save()
 
     def sync_loads(self) -> list[LoadState]:
         """Track the loads the options select now. Returns the ones that are new."""
@@ -267,12 +366,14 @@ class PhaseFinder:
         self._known_keys |= keys
 
     def sensor_keys(self) -> set[str]:
-        """Loads that get a phase sensor: the active ones, plus known loads whose source still
-        exists and is not excluded (an integration that is slow to start must not lose its
-        loads' sensors)."""
+        """Loads that get a phase sensor: the active ones. With automatic discovery on, also
+        known loads whose source still exists and is not excluded (an integration that is slow
+        to start must not lose its loads' sensors). With it off, only the included loads."""
+        keys = self.active_keys()
+        if not self.options.get(CONF_AUTO, True):
+            return keys
         ent_reg = er.async_get(self.hass)
         exclude = set(self.options.get(CONF_EXCLUDE) or ())
-        keys = self.active_keys()
         for key, load in self.loads.items():
             if key in keys or load.entity_id in exclude:
                 continue
@@ -286,7 +387,7 @@ class PhaseFinder:
                 self.hass, self._scheduled, hour=RUN_HOUR, minute=RUN_MINUTE, second=0
             )
         )
-        if self.analysed_until is None:
+        if self.last_run is None:
 
             @callback
             def _started(_hass: HomeAssistant) -> None:
@@ -295,6 +396,7 @@ class PhaseFinder:
             self._unsubs.append(async_at_started(self.hass, _started))
 
     async def async_stop(self) -> None:
+        self._stopped = True
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -335,6 +437,8 @@ class PhaseFinder:
                 async_dispatcher_send(self.hass, f"{SIGNAL_UPDATED}_{self.entry.entry_id}")
 
     async def _async_run(self, full: bool) -> None:
+        if self._stopped:
+            return
         started = time.time()
         new = self.sync_loads()
         if new:
@@ -344,61 +448,86 @@ class PhaseFinder:
         if not meters:
             _LOGGER.warning("No phase meter is configured")
             return
+        shown = {key: load.published for key, load in self.loads.items()} if full else None
         if full:
             for load in self.loads.values():
-                load.votes, load.history = {}, []
-                load.steps, load.tested, load.last_vote_ts = 0.0, 0.0, None
-            self.cross, self.mappings, self.analysed_until = {}, {}, None
+                load.reset()
+            self.cross, self.mappings = {}, {}
         params = self.params()
         recorder = get_instance(self.hass)
         now = time.time()
         oldest = now - min(recorder.keep_days, MAX_BACKFILL_DAYS) * DAY_S + 3600.0
-        start = max(self.analysed_until or oldest, oldest)
         end = now - params.window_s - 60.0
         active = {key: self.loads[key] for key in self.active_keys() if key in self.loads}
-        if end <= start or not active:
+        # Each load resumes at its own position; a new or reset one reads the kept history.
+        starts = {
+            key: max(load.analysed_until, oldest) if load.analysed_until is not None else oldest
+            for key, load in active.items()
+        }
+        todo = {key: load for key, load in active.items() if starts[key] < end}
+        if not todo:
+            if full and not self._stopped:
+                await self._async_save()
             return
+        snapshot = {key: load.analysed_until for key, load in todo.items()}
+        run_start = min(starts[key] for key in todo)
         reference = meters[0].name
         unmapped = [m.name for m in meters[1:] if m.name not in self.mappings]
 
-        totals, cross, samples = await self._async_analyse(meters, active, params, start, end)
-        self._add_cross(cross)
+        totals, cross, samples = await self._async_analyse(meters, todo, starts, params, end)
+        if self._stopped:
+            return
+        current = self._still_current(todo, snapshot)
+        self._add_cross(cross, current)
         learned = self._learn_mappings(meters)
-        if unmapped and any(name in learned for name in unmapped):
+        if unmapped and any(name in learned for name in unmapped) and current:
             # A meter's labels became known: analyse again so its readings vote this time.
             _LOGGER.debug("Learned phase mappings %s; analysing again", learned)
-            totals, _, samples = await self._async_analyse(meters, active, params, start, end)
+            totals, _, samples = await self._async_analyse(meters, todo, starts, params, end)
+            if self._stopped:
+                return
+            current = self._still_current(todo, snapshot)
 
         half_life = float(self.options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)) * DAY_S
         changes: list[tuple[LoadState, str | None, str | None, bool]] = []
-        run_votes = 0
-        for key, load in active.items():
+        run_votes = run_steps = run_tested = 0
+        analysed = 0
+        for key, load in todo.items():
+            if key not in current:
+                continue  # forgotten while the run was going: throw its results away
             if load.votes and not load.history:
                 # Saved by a version without per-day history: keep it as one period.
-                load.history = [[self.analysed_until or start, dict(load.votes)]]
+                load.history = [[load.analysed_until or starts[key], dict(load.votes)]]
             total = totals.get(key) or _Totals()
             moved = load.update(total.buckets, end, half_life)
             load.steps += total.steps
             load.tested += total.tested
             if total.last_vote_ts is not None:
                 load.last_vote_ts = total.last_vote_ts
+            run_steps += total.steps
+            run_tested += total.tested
             run_votes += sum(total.votes.values())
-            before = load.published
+            analysed += 1
+            # A full rescan compares the event with what was shown before it.
+            prior = shown.get(key) if shown is not None else load.published
             new = load.verdict
             # After a move the old answer is known to be wrong: show the new one right away.
-            load.published = new.phase if moved and new.phase else an.publish(before, new)
-            if load.published != before or moved:
-                changes.append((load, before, load.published, moved))
-        self.analysed_until = end
+            load.published = new.phase if moved and new.phase else an.publish(load.published, new)
+            if load.published != prior or moved:
+                changes.append((load, prior, load.published, moved))
+            # Each analysed load moves to the run's end, never backwards.
+            load.analysed_until = (
+                end if load.analysed_until is None else max(load.analysed_until, end)
+            )
         self.last_run = {
             "started_ts": started,
             "finished_ts": time.time(),
             "duration_s": round(time.time() - started, 1),
-            "from_ts": start,
+            "from_ts": run_start,
             "to_ts": end,
-            "loads": len(active),
-            "steps": sum(t.steps for t in totals.values()),
-            "tested": sum(t.tested for t in totals.values()),
+            "loads": analysed,
+            "steps": run_steps,
+            "tested": run_tested,
             "votes": run_votes,
             "meters": {
                 m.name: {
@@ -410,7 +539,11 @@ class PhaseFinder:
                 for m in meters
             },
         }
+        if self._stopped:
+            return
         await self._async_save()
+        if self._stopped:
+            return
         for load, old, new_phase, moved in changes:
             if moved:
                 _LOGGER.info("%s seems to have moved: %s -> %s", load.entity_id, old, new_phase)
@@ -425,8 +558,8 @@ class PhaseFinder:
             )
         _LOGGER.info(
             "Analysed %.1f days of history for %d loads: %d votes in %.1f s",
-            (end - start) / DAY_S,
-            len(active),
+            (end - run_start) / DAY_S,
+            analysed,
             run_votes,
             self.last_run["duration_s"],
         )
@@ -435,38 +568,57 @@ class PhaseFinder:
         self,
         meters: list[an.Meter],
         loads: Mapping[str, LoadState],
+        starts: Mapping[str, float],
         params: an.Params,
-        start: float,
         end: float,
-    ) -> tuple[dict[str, _Totals], dict[str, dict[str, int]], dict[str, int]]:
+    ) -> tuple[dict[str, _Totals], dict[str, dict[str, dict[str, int]]], dict[str, int]]:
         recorder = get_instance(self.hass)
         mappings = dict(self.mappings)
         totals: dict[str, _Totals] = {}
-        cross: dict[str, dict[str, int]] = {}
+        cross: dict[str, dict[str, dict[str, int]]] = {}
         samples: dict[str, int] = {}
         by_entity = {load.entity_id: key for key, load in loads.items()}
-        a = start
+        scales = {load.entity_id: self._load_scale(load.entity_id) for load in loads.values()}
+        a = min(starts[key] for key in loads)
         while a < end:
             b = min(a + CHUNK_S, end)
-            results, counts = await recorder.async_add_executor_job(
-                _analyse_chunk, self.hass, meters, list(by_entity), params, a, b, mappings
-            )
-            for entity_id, result in results.items():
-                totals.setdefault(by_entity[entity_id], _Totals()).add(a, result)
-                for meter, tally in result.cross.items():
-                    into = cross.setdefault(meter, {})
-                    for pair, n in tally.items():
-                        into[pair] = into.get(pair, 0) + n
-            for name, n in counts.items():
-                samples[name] = samples.get(name, 0) + n
+            # Only the loads that have not got past this chunk, each from its own position.
+            chunk = {
+                load.entity_id: (max(starts[key], a), b)
+                for key, load in loads.items()
+                if starts[key] < b
+            }
+            if chunk:
+                results, counts = await recorder.async_add_executor_job(
+                    _analyse_chunk, self.hass, meters, chunk, params, a, b, mappings, scales
+                )
+                for entity_id, result in results.items():
+                    key = by_entity[entity_id]
+                    totals.setdefault(key, _Totals()).add(a, result)
+                    for meter, tally in result.cross.items():
+                        into = cross.setdefault(key, {}).setdefault(meter, {})
+                        for pair, n in tally.items():
+                            into[pair] = into.get(pair, 0) + n
+                for name, n in counts.items():
+                    samples[name] = samples.get(name, 0) + n
             a = b
         return totals, cross, samples
 
-    def _add_cross(self, cross: Mapping[str, Mapping[str, int]]) -> None:
-        for meter, tally in cross.items():
-            into = self.cross.setdefault(meter, {})
-            for pair, n in tally.items():
-                into[pair] = into.get(pair, 0.0) + n
+    @staticmethod
+    def _still_current(
+        loads: Mapping[str, LoadState], snapshot: Mapping[str, float | None]
+    ) -> set[str]:
+        """The loads whose position is still the one they had when the run began."""
+        return {key for key, load in loads.items() if load.analysed_until == snapshot[key]}
+
+    def _add_cross(
+        self, cross: Mapping[str, Mapping[str, Mapping[str, int]]], keys: set[str]
+    ) -> None:
+        for key in keys:
+            for meter, tally in cross.get(key, {}).items():
+                into = self.cross.setdefault(meter, {})
+                for pair, n in tally.items():
+                    into[pair] = into.get(pair, 0.0) + n
 
     def _learn_mappings(self, meters: list[an.Meter]) -> dict[str, dict[str, str]]:
         """Update the other meters' phase mappings from the comparisons so far."""
@@ -510,7 +662,8 @@ class PhaseFinder:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "analysed_until": self.analysed_until,
+            "reference": self.reference,
+            "meters": self.meter_sensors,
             "cross": self.cross,
             "mappings": self.mappings,
             "last_run": self.last_run,
@@ -521,17 +674,28 @@ class PhaseFinder:
 def _analyse_chunk(
     hass: HomeAssistant,
     meters: list[an.Meter],
-    loads: list[str],
+    loads: Mapping[str, tuple[float, float]],
     params: an.Params,
     start: float,
     end: float,
     mappings: Mapping[str, Mapping[str, str]],
+    scales: Mapping[str, float],
 ) -> tuple[dict[str, an.LoadResult], dict[str, int]]:
-    """Read one chunk of history and vote. Runs in the recorder executor."""
+    """Read one chunk of history and vote. Runs in the recorder executor.
+
+    `loads` maps each load's entity id to the (start, end) range to analyse for it.
+    """
     sources = set(loads)
     for meter in meters:
         sources |= meter.sources()
     data = fetch(hass, sources, start - PRE_S, end + params.window_s + 60.0)
+    # Loads report W, kW or MW; the analysis works in watts.
+    for entity_id, scale in scales.items():
+        if scale != 1.0 and (series := data.get(entity_id)) is not None:
+            data[entity_id] = an.Series(
+                (t, None if v is None else v * scale)
+                for t, v in zip(series.ts, series.values, strict=True)
+            )
     counts: dict[str, int] = {}
     for meter in meters:
         # A meter is as fresh as its slowest phase.
@@ -541,7 +705,7 @@ def _analyse_chunk(
         )
     order = sorted(counts, key=counts.__getitem__, reverse=True)
     results = {
-        load: an.analyse_load(load, meters, data, params, start, end, mappings, order)
-        for load in loads
+        entity_id: an.analyse_load(entity_id, meters, data, params, a, b, mappings, order)
+        for entity_id, (a, b) in loads.items()
     }
     return results, counts

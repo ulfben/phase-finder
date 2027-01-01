@@ -15,6 +15,24 @@ Nobody needs to open the fuse box.
 the camera and the network rack never switch, so they have no phase yet. The screenshots show a
 demo house with simulated history.*
 
+## Requirements
+
+- Home Assistant 2025.8 or newer, with the recorder enabled (it is by default).
+- A 3-phase connection and a meter on the main fuse that reports **power per phase** (best)
+  or **current per phase** (a Tibber Pulse, many HAN/P1 readers): see [Current meters](#current-meters).
+- Power sensors (W or kW) on the loads you want to place: smart plugs, Shelly relays with power
+  metering, sub-meter channels...
+
+## Installation
+
+**Marketplace** (HACS before Home Assistant 2026.11): search for **Phase Finder**, install it and
+restart Home Assistant.
+
+**Manually**: copy `custom_components/phase_finder` into your `config/custom_components/` folder
+and restart Home Assistant.
+
+Then go to **Settings → Devices & services → Add integration → Phase Finder**.
+
 ## How it works
 
 When a plug's power jumps by, say, +2000 W, the phase it is wired to jumps by about 2000 W
@@ -42,30 +60,14 @@ reader, an inverter's grid meter, a Tibber Pulse, a clamp meter...).
 
 Loads that never switch (a network rack, a camera) have no steps, so their phase stays unknown.
 
-## Requirements
-
-- Home Assistant 2025.8 or newer, with the recorder enabled (it is by default).
-- A 3-phase connection and a meter on the main fuse that reports **power per phase** (best)
-  or **current per phase** (a Tibber Pulse, many HAN/P1 readers): see [Current meters](#current-meters).
-- Power sensors (W or kW) on the loads you want to place: smart plugs, Shelly relays with power
-  metering, sub-meter channels...
-
-## Installation
-
-**Marketplace** (HACS before Home Assistant 2026.11): search for **Phase Finder**, install it and
-restart Home Assistant.
-
-**Manually**: copy `custom_components/phase_finder` into your `config/custom_components/` folder
-and restart Home Assistant.
-
-Then go to **Settings → Devices & services → Add integration → Phase Finder**.
-
 ## Setup
 
 1. **Reference meter.** Phase Finder suggests the meters it finds (sensors whose names differ only
    in the phase, such as `..._phase_l1/_l2/_l3`, with the export side subtracted when there is
    one). Pick the one on your main fuse whose L1/L2/L3 you trust, normally the utility meter's
-   P1 port. You can also pick the sensors yourself.
+   P1 port. You can also pick the sensors yourself. Choosing another reference meter later, or
+   putting its phases in another order, starts over: everything learned belongs to the old
+   L1/L2/L3.
 
    <img alt="Setup: choosing the reference meter from the meters found" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-meter.png" width="400">
 
@@ -92,7 +94,7 @@ of the power sensor plus `_phase` (`sensor.dishwasher_power` → `sensor.dishwas
 |---|---|
 | State | `L1`, `L2`, `L3`, `L1+L2`, `L1+L3`, `L2+L3`, `L1+L2+L3`, or unknown |
 | `label` | The state for display: `L3`, `L3?` while it is still a guess, `?` when unknown |
-| `certain` | `true` once the confidence is at least 0.8 over 8 or more votes |
+| `certain` | `true` once the confidence is at least 0.8 over 8 or more votes, and for a single-phase answer multi-phase votes are at most a third of all votes |
 | `confidence` | 0–1. Two votes out of two gives 0.6; twenty out of twenty gives 0.91 |
 | `votes` | The (fading) vote count per phase |
 | `candidate` | Present when the current evidence points elsewhere than the state, but not clearly enough to change it yet |
@@ -144,6 +146,9 @@ content: |
   {% endfor %}
 ```
 
+The totals are estimates: they include guessed phases, and a multi-phase load is split evenly
+between its phases.
+
 The phase with its guess marker, in an entities card:
 
 ```yaml
@@ -168,8 +173,12 @@ top, the phase entity is the power entity plus `_phase`:
 (40 W) and the time window compared around a step (±12 s). A shorter window needs meters that
 report more often.
 
-`tools/replay_sqlite.py` runs the analysis on a copy of (or read-only on) a recorder SQLite
-database outside Home Assistant, for experimenting with the parameters.
+`tools/replay_sqlite.py` runs the analysis on a recorder SQLite database outside Home Assistant,
+read-only, and prints the phase, confidence and votes for each load. Give it the database and
+the file from **Download diagnostics** (Settings → Devices & services → Phase Finder → ⋮); it
+needs nothing else. `--min-step` and `--window` replace the settings:
+
+    python tools/replay_sqlite.py home-assistant_v2.db diagnostics.json
 
 ## Current meters
 
@@ -183,6 +192,17 @@ On the house this was developed in, a Tibber Pulse (current only, a reading ever
 11 of 16 known loads correctly and none wrongly, with half the votes a power meter gave. Use a
 power meter as the reference when you have one, and add the current meter as an extra meter if
 it reports more often.
+
+## Troubleshooting
+
+- **A load stays unknown.** It may never switch (see [How it works](#how-it-works)), its steps may
+  be smaller than the smallest step in [Tuning](#tuning), or the meter may report too seldom
+  around a step (see [Limitations](#limitations)). Check that both the load's power sensor and
+  the meter are recorded; the recorder can be set to exclude entities.
+- **A plug was moved.** Use `phase_finder.forget`, as described in
+  [Actions and events](#actions-and-events).
+- **What a run did.** See **Last analysis** in [Entities](#entities): few samples from a meter,
+  or no mapping learned for it, explains a load that stays unknown.
 
 ## Limitations
 

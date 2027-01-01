@@ -6,7 +6,6 @@ pythonpath = [".", "tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py313"
-extend-exclude = ["tools/replay_sqlite.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
