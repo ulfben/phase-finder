@@ -68,18 +68,18 @@ Then go to **Settings → Devices & services → Add integration → Phase Finde
    one). Pick the one on your main fuse whose L1/L2/L3 you trust, normally the utility meter's
    P1 port. You can also pick the sensors yourself.
 
-   <img alt="Setup: choosing the reference meter from the meters found" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-meter.png" width="480">
+   <img alt="Setup: choosing the reference meter from the meters found" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-meter.png" width="400">
 
 2. **More meters** (optional). Add other meters on the main fuse that report more often, such
    as an inverter's grid meter. Not sub-meters that measure only part of the house.
 
-   <img alt="Setup: adding an inverter's grid meter as a second meter" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-more-meters.png" width="480">
+   <img alt="Setup: adding an inverter's grid meter as a second meter" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-more-meters.png" width="400">
 
 3. **Loads.** By default Phase Finder analyses every power sensor that looks like a single load
    (it skips meters, inverters, template and statistics sensors, totals and forecasts), including
    ones added later. You can add and exclude sensors.
 
-   <img alt="Setup: the list of loads found automatically" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-loads.png" width="480">
+   <img alt="Setup: the list of loads found automatically" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-loads.png" width="400">
 
 The first analysis runs two minutes after setup, over the history the recorder keeps (at most
 the last 30 days). After that it runs weekly at 03:17 (the interval is in the options).
@@ -98,7 +98,7 @@ of the power sensor plus `_phase` (`sensor.dishwasher_power` → `sensor.dishwas
 | `votes` | The (fading) vote count per phase |
 | `candidate` | Present when the current evidence points elsewhere than the state, but not clearly enough to change it yet |
 
-<img alt="A phase sensor: the state L3, its confidence and its votes" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/phase-sensor.png" width="480">
+<img alt="A phase sensor: the state L3, its confidence and its votes" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/phase-sensor.png" width="400">
 
 If you rename a device and let Home Assistant update its entity ids, the phase sensor becomes
 `sensor.<device>_phase`. Rename it back if a dashboard looks for the `_power_phase` name.
@@ -122,7 +122,7 @@ On the **Phase Finder** service device:
 
 What is running on each phase right now, in a Markdown card. It finds the loads by itself:
 
-![A table with the running loads and the total power per phase](https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/dashboard-phases.png)
+<img alt="A table with the running loads and the total power per phase" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/dashboard-phases.png" width="480">
 
 ```yaml
 type: markdown
