@@ -65,7 +65,9 @@ Then go to **Settings → Devices & services → Add integration → Phase Finde
 1. **Reference meter.** Phase Finder suggests the meters it finds (sensors whose names differ only
    in the phase, such as `..._phase_l1/_l2/_l3`, with the export side subtracted when there is
    one). Pick the one on your main fuse whose L1/L2/L3 you trust, normally the utility meter's
-   P1 port. You can also pick the sensors yourself.
+   P1 port. You can also pick the sensors yourself. Choosing another reference meter later, or
+   putting its phases in another order, starts over: everything learned belongs to the old
+   L1/L2/L3.
 
    <img alt="Setup: choosing the reference meter from the meters found" src="https://raw.githubusercontent.com/ulfben/phase-finder/main/docs/images/setup-meter.png" width="400">
 

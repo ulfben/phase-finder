@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 
 from freezegun.api import FrozenDateTimeFactory
@@ -10,7 +11,10 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -367,3 +371,234 @@ async def test_full_rescan_shows_only_the_new_answer(
             "moved": False,
         }
     ]
+
+
+async def _save_state(hass: HomeAssistant, entry: MockConfigEntry, data: dict) -> None:
+    await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_save(data)
+
+
+def _load_record(entity_id: str, votes: dict, published: str | None) -> dict:
+    return {
+        "entity_id": entity_id,
+        "votes": votes,
+        "published": published,
+        "steps": 20.0,
+        "tested": 20.0,
+        "last_vote_ts": 4500.0,
+        "history": [[4500.0, votes]],
+        "analysed_until": 5000.0,
+    }
+
+
+async def test_changing_reference_starts_over(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Another reference meter, or another order of its phases, starts over."""
+    hass.states.async_set("sensor.dishwasher_power", "0", W)
+    await _record_history(hass, freezer)
+    swapped = {
+        "name": "Meter",
+        "l1": "sensor.grid_l1",
+        "l2": "sensor.grid_l3",
+        "l3": "sensor.grid_l2",
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={"meters": [swapped], "auto": False, "include": ["sensor.dishwasher_power"]},
+    )
+    entry.add_to_hass(hass)
+    key = "entity:sensor.dishwasher_power"
+    await _save_state(
+        hass,
+        entry,
+        {
+            "reference": [
+                "entity:sensor.grid_l1",
+                "entity:sensor.grid_l2",
+                "entity:sensor.grid_l3",
+            ],
+            "meters": {},
+            "cross": {"sensor.other": {"L1>L2": 5}},
+            "mappings": {"sensor.other": {"L1": "L2", "L2": "L1", "L3": "L3"}},
+            "last_run": {"finished_ts": 6000.0},
+            "loads": {key: _load_record("sensor.dishwasher_power", {"L2": 20.0}, "L2")},
+        },
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    finder = entry.runtime_data
+    assert finder.loads[key].votes == {}
+    assert finder.loads[key].published is None
+    assert finder.loads[key].analysed_until is None
+    assert finder.mappings == {}
+    assert finder.cross == {}
+    assert finder.last_run is None
+    assert finder.reference == [
+        "entity:sensor.grid_l1",
+        "entity:sensor.grid_l3",
+        "entity:sensor.grid_l2",
+    ]
+
+    # The normal first run then analyses the kept history again by itself, with the new
+    # labels (the plug was on the old L2, which the reordered reference calls L3).
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=121))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "L3"
+
+
+async def test_changed_other_meter_drops_its_mapping_only(hass: HomeAssistant) -> None:
+    """Changing one other meter drops only its mapping and comparisons; votes stay."""
+    meter = {
+        "name": "Meter",
+        "l1": "sensor.grid_l1",
+        "l2": "sensor.grid_l2",
+        "l3": "sensor.grid_l3",
+    }
+    inverter = {
+        "name": "Inverter",
+        "l1": "sensor.inv_l1",
+        "l2": "sensor.inv_l2",
+        "l3": "sensor.inv_l3",
+    }
+    reordered = {
+        "name": "Other",
+        "l1": "sensor.other_l2",
+        "l2": "sensor.other_l1",
+        "l3": "sensor.other_l3",
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={
+            "meters": [meter, inverter, reordered],
+            "auto": False,
+            "include": ["sensor.dishwasher_power"],
+        },
+    )
+    entry.add_to_hass(hass)
+    key = "entity:sensor.dishwasher_power"
+    await _save_state(
+        hass,
+        entry,
+        {
+            "reference": [
+                "entity:sensor.grid_l1",
+                "entity:sensor.grid_l2",
+                "entity:sensor.grid_l3",
+            ],
+            "meters": {
+                "sensor.inv_l1": [
+                    "entity:sensor.inv_l1",
+                    "entity:sensor.inv_l2",
+                    "entity:sensor.inv_l3",
+                ],
+                "sensor.other_l1": [
+                    "entity:sensor.other_l1",
+                    "entity:sensor.other_l2",
+                    "entity:sensor.other_l3",
+                ],
+            },
+            "mappings": {
+                "sensor.inv_l1": {"L1": "L1", "L2": "L2", "L3": "L3"},
+                "sensor.other_l1": {"L1": "L2", "L2": "L3", "L3": "L1"},
+            },
+            "cross": {
+                "sensor.inv_l1": {"L1>L1": 10},
+                "sensor.other_l1": {"L1>L2": 10},
+            },
+            "last_run": {"finished_ts": 6000.0},
+            "loads": {key: _load_record("sensor.dishwasher_power", {"L2": 20.0}, "L2")},
+        },
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    finder = entry.runtime_data
+    assert finder.loads[key].votes == {"L2": 20.0}
+    assert finder.loads[key].published == "L2"
+    assert finder.mappings == {"sensor.inv_l1": {"L1": "L1", "L2": "L2", "L3": "L3"}}
+    assert finder.cross == {"sensor.inv_l1": {"L1>L1": 10}}
+
+
+async def test_renamed_meter_sensor_is_the_same_meter(hass: HomeAssistant) -> None:
+    """Renaming a meter's sensor does not count as another meter."""
+    ent_reg = er.async_get(hass)
+    ids = []
+    for object_id in ("grid_l1", "grid_l2", "grid_l3"):
+        created = ent_reg.async_get_or_create(
+            "sensor",
+            "test",
+            object_id,
+            suggested_object_id=object_id,
+            unit_of_measurement="W",
+            original_device_class="power",
+        )
+        ids.append(created.id)
+    ent_reg.async_update_entity("sensor.grid_l1", new_entity_id="sensor.mains_l1")
+    meter = {
+        "name": "Meter",
+        "l1": "sensor.mains_l1",
+        "l2": "sensor.grid_l2",
+        "l3": "sensor.grid_l3",
+    }
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={"meters": [meter], "auto": False, "include": ["sensor.dishwasher_power"]},
+    )
+    entry.add_to_hass(hass)
+    key = "entity:sensor.dishwasher_power"
+    await _save_state(
+        hass,
+        entry,
+        {
+            "reference": ids,
+            "meters": {},
+            "cross": {},
+            "mappings": {},
+            "last_run": {"finished_ts": 6000.0},
+            "loads": {key: _load_record("sensor.dishwasher_power", {"L2": 20.0}, "L2")},
+        },
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    finder = entry.runtime_data
+    assert finder.loads[key].votes == {"L2": 20.0}
+    assert finder.loads[key].published == "L2"
+    assert finder.last_run is not None
+
+
+async def test_unload_during_run_does_not_save_or_publish(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A run still going when the entry unloads saves and publishes nothing."""
+    hass.states.async_set("sensor.dishwasher_power", "0", W)
+    await _record_history(hass, freezer)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={"meters": [METER], "auto": False, "include": ["sensor.dishwasher_power"]},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    finder = entry.runtime_data
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original = finder._async_analyse
+
+    async def slow(*args: object, **kwargs: object) -> object:
+        started.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    finder._async_analyse = slow
+    events: list[dict] = []
+    hass.bus.async_listen(EVENT_PHASE_CHANGED, lambda event: events.append(event.data))
+    task = hass.async_create_task(finder.async_run())
+    await started.wait()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    release.set()
+    await task
+    await hass.async_block_till_done()
+    assert events == []
+    saved = await Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry.entry_id}").async_load()
+    assert saved is None or not any(
+        load.get("votes") for load in (saved.get("loads") or {}).values()
+    )

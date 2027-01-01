@@ -169,10 +169,13 @@ class PhaseFinder:
         self._lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self.loads: dict[str, LoadState] = {}
+        self.reference: list[str] | None = None
+        self.meter_sensors: dict[str, list[str]] = {}
         self.cross: dict[str, dict[str, float]] = {}
         self.mappings: dict[str, dict[str, str]] = {}
         self.last_run: dict[str, Any] | None = None
         self.running = False
+        self._stopped = False
         self._known_keys: set[str] = set()
         self._new_load_listeners: list[Callable[[list[LoadState]], None]] = []
 
@@ -237,6 +240,50 @@ class PhaseFinder:
                 return option.get(CONF_NAME) or name
         return name
 
+    def _meter_fingerprint(self, option: Mapping[str, Any]) -> list[str]:
+        """A meter's three phase sensors in L1-L2-L3 order, by registry id when there is one."""
+        ent_reg = er.async_get(self.hass)
+        ids: list[str] = []
+        for phase_field in PHASE_FIELDS:
+            entity_id = option[phase_field]
+            entry = ent_reg.async_get(entity_id)
+            ids.append(entry.id if entry else f"entity:{entity_id}")
+        return ids
+
+    def _reconcile_meters(self) -> None:
+        """Check the meters the saved data was made with against the meters configured now."""
+        options = self.meter_options
+        if not options:
+            return
+        reference = self._meter_fingerprint(options[0])
+        others = {option["l1"]: self._meter_fingerprint(option) for option in options[1:]}
+        if self.reference is None:
+            # Saved by 2027.1.3: it was made with the meters configured now. Don't reset.
+            self.reference, self.meter_sensors = reference, others
+            return
+        if self.reference != reference:
+            # Another reference meter or phase order: all learned data used the old labels.
+            for load in self.loads.values():
+                load.reset()
+            self.cross, self.mappings, self.last_run = {}, {}, None
+            self.reference, self.meter_sensors = reference, others
+            return
+        # Same reference. Keep an other meter's mapping and comparisons only if its three
+        # phase sensors, in order, are unchanged (a renamed entity keeps its registry id).
+        saved = self.meter_sensors
+        mappings: dict[str, dict[str, str]] = {}
+        cross: dict[str, dict[str, float]] = {}
+        for name, sensors in others.items():
+            old_name = name if saved.get(name) == sensors else next(
+                (old for old, old_sensors in saved.items() if old_sensors == sensors), None
+            )
+            if old_name is not None and old_name in self.mappings:
+                mappings[name] = self.mappings[old_name]
+            if old_name is not None and old_name in self.cross:
+                cross[name] = self.cross[old_name]
+        self.mappings, self.cross = mappings, cross
+        self.reference, self.meter_sensors = reference, others
+
     def load_keys(self) -> dict[str, str]:
         """entity_id -> storage key for the loads to analyse now."""
         ent_reg = er.async_get(self.hass)
@@ -250,6 +297,8 @@ class PhaseFinder:
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
+        self.reference = data.get("reference")
+        self.meter_sensors = data.get("meters") or {}
         self.cross = data.get("cross") or {}
         self.mappings = data.get("mappings") or {}
         self.last_run = data.get("last_run")
@@ -268,6 +317,7 @@ class PhaseFinder:
                     load.analysed_until = shared_until
             self.loads[key] = load
         self.sync_loads()
+        self._reconcile_meters()
 
     def sync_loads(self) -> list[LoadState]:
         """Track the loads the options select now. Returns the ones that are new."""
@@ -325,6 +375,7 @@ class PhaseFinder:
             self._unsubs.append(async_at_started(self.hass, _started))
 
     async def async_stop(self) -> None:
+        self._stopped = True
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -365,6 +416,8 @@ class PhaseFinder:
                 async_dispatcher_send(self.hass, f"{SIGNAL_UPDATED}_{self.entry.entry_id}")
 
     async def _async_run(self, full: bool) -> None:
+        if self._stopped:
+            return
         started = time.time()
         new = self.sync_loads()
         if new:
@@ -394,7 +447,7 @@ class PhaseFinder:
         }
         todo = {key: load for key, load in active.items() if starts[key] < end}
         if not todo:
-            if full:
+            if full and not self._stopped:
                 await self._async_save()
             return
         snapshot = {key: load.analysed_until for key, load in todo.items()}
@@ -403,6 +456,8 @@ class PhaseFinder:
         unmapped = [m.name for m in meters[1:] if m.name not in self.mappings]
 
         totals, cross, samples = await self._async_analyse(meters, todo, starts, params, end)
+        if self._stopped:
+            return
         current = self._still_current(todo, snapshot)
         self._add_cross(cross, current)
         learned = self._learn_mappings(meters)
@@ -410,6 +465,8 @@ class PhaseFinder:
             # A meter's labels became known: analyse again so its readings vote this time.
             _LOGGER.debug("Learned phase mappings %s; analysing again", learned)
             totals, _, samples = await self._async_analyse(meters, todo, starts, params, end)
+            if self._stopped:
+                return
             current = self._still_current(todo, snapshot)
 
         half_life = float(self.options.get(CONF_HALF_LIFE_DAYS, DEFAULT_HALF_LIFE_DAYS)) * DAY_S
@@ -463,7 +520,11 @@ class PhaseFinder:
                 for m in meters
             },
         }
+        if self._stopped:
+            return
         await self._async_save()
+        if self._stopped:
+            return
         for load, old, new_phase, moved in changes:
             if moved:
                 _LOGGER.info("%s seems to have moved: %s -> %s", load.entity_id, old, new_phase)
@@ -584,6 +645,8 @@ class PhaseFinder:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "reference": self.reference,
+            "meters": self.meter_sensors,
             "cross": self.cross,
             "mappings": self.mappings,
             "last_run": self.last_run,
