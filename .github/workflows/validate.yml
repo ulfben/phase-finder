@@ -25,9 +25,14 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.14 gets a current Home Assistant; 3.13 stops at 2026.2 and covers older ones.
+        python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
-      - run: uv venv --python 3.13 && uv pip install -r requirements_test.txt
+      - run: uv venv --python ${{ matrix.python }} && uv pip install -r requirements_test.txt
       - run: uv run ruff check .
       - run: uv run pytest
