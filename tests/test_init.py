@@ -15,7 +15,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
-from custom_components.phase_finder.const import DOMAIN, STORAGE_VERSION
+from custom_components.phase_finder.const import DOMAIN, EVENT_PHASE_CHANGED, STORAGE_VERSION
 
 W = {"device_class": "power", "unit_of_measurement": "W", "state_class": "measurement"}
 KW = {"device_class": "power", "unit_of_measurement": "kW", "state_class": "measurement"}
@@ -322,3 +322,48 @@ async def test_loads_data_saved_by_2027_1_3(hass: HomeAssistant) -> None:
     assert finder.last_run == legacy["last_run"]
     # The kW load with no steps gets no position, so its history is read again in watts.
     assert finder.loads[b_key].analysed_until is None
+
+
+async def test_full_rescan_shows_only_the_new_answer(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A full rescan forgets the shown phase and reports against what was shown before."""
+    hass.states.async_set("sensor.dishwasher_power", "0", W)
+    await _record_history(hass, freezer)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        options={"meters": [METER], "auto": False, "include": ["sensor.dishwasher_power"]},
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    finder = entry.runtime_data
+    await finder.async_run()
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "L2"
+
+    events: list[dict] = []
+    hass.bus.async_listen(EVENT_PHASE_CHANGED, lambda event: events.append(event.data))
+
+    # The same phase again: no event.
+    await hass.services.async_call(DOMAIN, "rescan", {"full": True}, blocking=True)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "L2"
+    assert events == []
+
+    # A rescan that finds nothing shows unknown and announces the change.
+    async def nothing(*args: object, **kwargs: object) -> tuple:
+        return {}, {}, {}
+
+    finder._async_analyse = nothing
+    await hass.services.async_call(DOMAIN, "rescan", {"full": True}, blocking=True)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "unknown"
+    assert events == [
+        {
+            "entity_id": "sensor.dishwasher_power",
+            "old_phase": "L2",
+            "new_phase": None,
+            "moved": False,
+        }
+    ]

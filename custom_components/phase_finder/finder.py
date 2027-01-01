@@ -374,6 +374,7 @@ class PhaseFinder:
         if not meters:
             _LOGGER.warning("No phase meter is configured")
             return
+        shown = {key: load.published for key, load in self.loads.items()} if full else None
         if full:
             for load in self.loads.values():
                 load.reset()
@@ -431,12 +432,13 @@ class PhaseFinder:
             run_tested += total.tested
             run_votes += sum(total.votes.values())
             analysed += 1
-            before = load.published
+            # A full rescan compares the event with what was shown before it.
+            prior = shown.get(key) if shown is not None else load.published
             new = load.verdict
             # After a move the old answer is known to be wrong: show the new one right away.
-            load.published = new.phase if moved and new.phase else an.publish(before, new)
-            if load.published != before or moved:
-                changes.append((load, before, load.published, moved))
+            load.published = new.phase if moved and new.phase else an.publish(load.published, new)
+            if load.published != prior or moved:
+                changes.append((load, prior, load.published, moved))
             # Each analysed load moves to the run's end, never backwards.
             load.analysed_until = end if load.analysed_until is None else max(
                 load.analysed_until, end
