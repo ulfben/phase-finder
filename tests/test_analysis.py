@@ -203,3 +203,16 @@ def test_current_meter_matches_either_sign() -> None:
     assert an.classify(500.0, deltas, PARAMS) is None  # a signed meter would not accept it
     # ...but it can't tell a split over two phases.
     assert an.classify(1000.0, {"L1": 500.0, "L2": 0.0, "L3": 500.0}, PARAMS, True) is None
+
+
+def test_conflicting_multi_phase_votes_are_not_certain() -> None:
+    v = an.verdict({"L1": 10, "L1+L2": 9, "L1+L3": 9})
+    assert v.phase == "L1"
+    assert round(v.confidence, 2) == 0.85
+    assert not an.is_certain(v)
+    # Up to 15 % stray multi-phase votes still leave a certain single-phase answer.
+    assert an.is_certain(an.verdict({"L1": 85, "L1+L2": 15}))
+    # Exactly a third is not more than a third.
+    assert an.is_certain(an.verdict({"L1": 20, "L1+L2": 10}))
+    # A multi-phase load is still certain.
+    assert an.is_certain(an.verdict({"L1+L3": 20}))

@@ -94,7 +94,7 @@ of the power sensor plus `_phase` (`sensor.dishwasher_power` → `sensor.dishwas
 |---|---|
 | State | `L1`, `L2`, `L3`, `L1+L2`, `L1+L3`, `L2+L3`, `L1+L2+L3`, or unknown |
 | `label` | The state for display: `L3`, `L3?` while it is still a guess, `?` when unknown |
-| `certain` | `true` once the confidence is at least 0.8 over 8 or more votes |
+| `certain` | `true` once the confidence is at least 0.8 over 8 or more votes, and for a single-phase answer multi-phase votes are at most a third of all votes |
 | `confidence` | 0–1. Two votes out of two gives 0.6; twenty out of twenty gives 0.91 |
 | `votes` | The (fading) vote count per phase |
 | `candidate` | Present when the current evidence points elsewhere than the state, but not clearly enough to change it yet |

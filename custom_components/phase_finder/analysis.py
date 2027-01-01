@@ -363,6 +363,8 @@ class VerdictParams:
     multi_share: float = 0.5  # multi-phase steps that make up this share of the votes
     certain_confidence: float = 0.8  # below this the answer is shown as a guess
     certain_votes: float = 8.0
+    # A single-phase answer is not certain when multi-phase votes exceed this share of all votes
+    certain_multi_share: float = 1.0 / 3.0
     switch_confidence: float = 0.75  # a published answer changes only for a clearer one
 
 
@@ -372,6 +374,7 @@ class Verdict:
     confidence: float  # 0..1, shrunk towards 0 when there are few votes
     share: float  # share of votes that agree with the phase
     total: float
+    multi_share: float = 0.0  # share of all votes that name more than one phase
 
     @property
     def phases(self) -> tuple[str, ...]:
@@ -395,14 +398,16 @@ def verdict(votes: Mapping[str, float], params: VerdictParams | None = None) -> 
     total = float(sum(votes.values()))
     if total <= 0 or total < p.min_votes:
         return Verdict(None, 0.0, 0.0, total)
+    multi = sum(count for key, count in votes.items() if len(key_phases(key)) > 1)
+    multi_share = multi / total
     top_key = max(votes, key=votes.__getitem__)
     if len(key_phases(top_key)) > 1 and votes[top_key] / total >= p.multi_share:
         agree = votes[top_key]
-        return Verdict(top_key, _confidence(agree, total), agree / total, total)
+        return Verdict(top_key, _confidence(agree, total), agree / total, total, multi_share)
     singles = {ph: votes.get(ph, 0.0) for ph in PHASES}
     single_total = sum(singles.values())
     if single_total <= 0:
-        return Verdict(None, 0.0, 0.0, total)
+        return Verdict(None, 0.0, 0.0, total, multi_share)
     involved = [
         ph
         for ph in PHASES
@@ -411,12 +416,12 @@ def verdict(votes: Mapping[str, float], params: VerdictParams | None = None) -> 
     if len(involved) >= 2:
         key = phase_key(involved)
         agree = sum(c for k, c in votes.items() if set(key_phases(k)) <= set(involved))
-        return Verdict(key, _confidence(agree, total), agree / total, total)
+        return Verdict(key, _confidence(agree, total), agree / total, total, multi_share)
     # A single phase. Stray multi-phase votes (another load switching at the same moment)
     # don't count against it; with a low share it is only a guess, which the confidence shows.
     top = max(PHASES, key=singles.__getitem__)
     agree = singles[top]
-    return Verdict(top, _confidence(agree, single_total), agree / single_total, total)
+    return Verdict(top, _confidence(agree, single_total), agree / single_total, total, multi_share)
 
 
 def _single_share(votes: Mapping[str, float]) -> tuple[str | None, float, float]:
@@ -472,11 +477,11 @@ def publish(current: str | None, new: Verdict, params: VerdictParams | None = No
 
 def is_certain(v: Verdict, params: VerdictParams | None = None) -> bool:
     p = params or VerdictParams()
-    return (
-        v.phase is not None
-        and v.confidence >= p.certain_confidence
-        and (v.total >= p.certain_votes)
-    )
+    if v.phase is None or v.confidence < p.certain_confidence or v.total < p.certain_votes:
+        return False
+    # Stray multi-phase votes don't change the phase or the confidence, but too many of them
+    # mean a single-phase answer is not certain yet.
+    return not (len(key_phases(v.phase)) == 1 and v.multi_share > p.certain_multi_share)
 
 
 def decay(votes: Mapping[str, float], elapsed_s: float, half_life_s: float) -> dict[str, float]:
