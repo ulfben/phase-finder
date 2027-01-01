@@ -1,2 +1,4 @@
 pytest-homeassistant-custom-component
 ruff
+# Home Assistant 2026.10's own pin; the test package (0.13.375) does not work with newer ones.
+habluetooth==7.1.2; python_version >= "3.14"
