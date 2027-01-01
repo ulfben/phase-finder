@@ -140,6 +140,18 @@ class LoadState:
         )
 
 
+def _same_sensors(old: list[list[str | None]], new: list[list[str | None]]) -> bool:
+    """Whether two meter records are the same sensors in the same order.
+
+    The registry ids decide, so a sensor picked again under a new name is the same. Without
+    both ids the entity ids do: a sensor renamed in Home Assistant is missing from the
+    registry under the name that is still configured here, and is no other meter.
+    """
+    return all(
+        a[0] == b[0] if a[0] and b[0] else a[1] == b[1] for a, b in zip(old, new, strict=True)
+    )
+
+
 @dataclass
 class _Totals:
     steps: int = 0
@@ -170,8 +182,9 @@ class PhaseFinder:
         self._lock = asyncio.Lock()
         self._unsubs: list[CALLBACK_TYPE] = []
         self.loads: dict[str, LoadState] = {}
-        self.reference: list[str] | None = None
-        self.meter_sensors: dict[str, list[str]] = {}
+        # The meters the saved data was made with, as _meter_sensors gives them.
+        self.reference: list[list[str | None]] | None = None
+        self.meter_sensors: dict[str, list[list[str | None]]] = {}
         self.cross: dict[str, dict[str, float]] = {}
         self.mappings: dict[str, dict[str, str]] = {}
         self.last_run: dict[str, Any] | None = None
@@ -241,42 +254,44 @@ class PhaseFinder:
                 return option.get(CONF_NAME) or name
         return name
 
-    def _meter_fingerprint(self, option: Mapping[str, Any]) -> list[str]:
-        """A meter's three phase sensors in L1-L2-L3 order, by registry id when there is one."""
+    def _meter_sensors(self, option: Mapping[str, Any]) -> list[list[str | None]]:
+        """A meter's phase sensors in L1-L2-L3 order, as [registry id or None, entity id]."""
         ent_reg = er.async_get(self.hass)
-        ids: list[str] = []
+        sensors: list[list[str | None]] = []
         for phase_field in PHASE_FIELDS:
-            entity_id = option[phase_field]
-            entry = ent_reg.async_get(entity_id)
-            ids.append(entry.id if entry else f"entity:{entity_id}")
-        return ids
+            entry = ent_reg.async_get(option[phase_field])
+            sensors.append([entry.id if entry else None, option[phase_field]])
+        return sensors
 
-    def _reconcile_meters(self) -> None:
-        """Check the meters the saved data was made with against the meters configured now."""
+    def _reconcile_meters(self) -> bool:
+        """Check the meters the saved data was made with against the meters configured now.
+
+        Returns True if the data had no record of its meters, so the record needs saving.
+        """
         options = self.meter_options
         if not options:
-            return
-        reference = self._meter_fingerprint(options[0])
-        others = {option["l1"]: self._meter_fingerprint(option) for option in options[1:]}
+            return False
+        reference = self._meter_sensors(options[0])
+        others = {option["l1"]: self._meter_sensors(option) for option in options[1:]}
         if self.reference is None:
             # Saved by 2027.1.3: it was made with the meters configured now. Don't reset.
             self.reference, self.meter_sensors = reference, others
-            return
-        if self.reference != reference:
+            return True
+        if not _same_sensors(self.reference, reference):
             # Another reference meter or phase order: all learned data used the old labels.
             for load in self.loads.values():
                 load.reset()
             self.cross, self.mappings, self.last_run = {}, {}, None
             self.reference, self.meter_sensors = reference, others
-            return
+            return False
         # Same reference. Keep an other meter's mapping and comparisons only if its three
         # phase sensors, in order, are unchanged (a renamed entity keeps its registry id).
         saved = self.meter_sensors
         mappings: dict[str, dict[str, str]] = {}
         cross: dict[str, dict[str, float]] = {}
         for name, sensors in others.items():
-            old_name = name if saved.get(name) == sensors else next(
-                (old for old, old_sensors in saved.items() if old_sensors == sensors), None
+            old_name = next(
+                (old for old, was in saved.items() if _same_sensors(was, sensors)), None
             )
             if old_name is not None and old_name in self.mappings:
                 mappings[name] = self.mappings[old_name]
@@ -284,6 +299,7 @@ class PhaseFinder:
                 cross[name] = self.cross[old_name]
         self.mappings, self.cross = mappings, cross
         self.reference, self.meter_sensors = reference, others
+        return False
 
     def load_keys(self) -> dict[str, str]:
         """entity_id -> storage key for the loads to analyse now."""
@@ -318,7 +334,9 @@ class PhaseFinder:
                     load.analysed_until = shared_until
             self.loads[key] = load
         self.sync_loads()
-        self._reconcile_meters()
+        if self._reconcile_meters():
+            # Now, not after the next run: the meter may be changed before that.
+            await self._async_save()
 
     def sync_loads(self) -> list[LoadState]:
         """Track the loads the options select now. Returns the ones that are new."""
@@ -443,9 +461,7 @@ class PhaseFinder:
         active = {key: self.loads[key] for key in self.active_keys() if key in self.loads}
         # Each load resumes at its own position; a new or reset one reads the kept history.
         starts = {
-            key: max(load.analysed_until, oldest)
-            if load.analysed_until is not None
-            else oldest
+            key: max(load.analysed_until, oldest) if load.analysed_until is not None else oldest
             for key, load in active.items()
         }
         todo = {key: load for key, load in active.items() if starts[key] < end}
@@ -500,8 +516,8 @@ class PhaseFinder:
             if load.published != prior or moved:
                 changes.append((load, prior, load.published, moved))
             # Each analysed load moves to the run's end, never backwards.
-            load.analysed_until = end if load.analysed_until is None else max(
-                load.analysed_until, end
+            load.analysed_until = (
+                end if load.analysed_until is None else max(load.analysed_until, end)
             )
         self.last_run = {
             "started_ts": started,
@@ -555,9 +571,7 @@ class PhaseFinder:
         starts: Mapping[str, float],
         params: an.Params,
         end: float,
-    ) -> tuple[
-        dict[str, _Totals], dict[str, dict[str, dict[str, int]]], dict[str, int]
-    ]:
+    ) -> tuple[dict[str, _Totals], dict[str, dict[str, dict[str, int]]], dict[str, int]]:
         recorder = get_instance(self.hass)
         mappings = dict(self.mappings)
         totals: dict[str, _Totals] = {}

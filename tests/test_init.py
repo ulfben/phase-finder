@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -42,9 +43,7 @@ async def _record_history(
     for tick in range(1200):
         if tick % 60 == 0:
             second_on = not second_on
-            hass.states.async_set(
-                "sensor.washing_machine_power", "400" if second_on else "0", W
-            )
+            hass.states.async_set("sensor.washing_machine_power", "400" if second_on else "0", W)
         if tick % 60 == 30:
             plug_on = not plug_on
             if kw:
@@ -327,6 +326,14 @@ async def test_loads_data_saved_by_2027_1_3(hass: HomeAssistant) -> None:
     # The kW load with no steps gets no position, so its history is read again in watts.
     assert finder.loads[b_key].analysed_until is None
 
+    # The meters are on record from the update on, so a change before the next run counts.
+    swapped = {**METER, "l1": METER["l2"], "l2": METER["l1"]}
+    hass.config_entries.async_update_entry(entry, options={**options, "meters": [swapped]})
+    await hass.async_block_till_done()
+    assert entry.runtime_data is not finder
+    assert entry.runtime_data.loads[a_key].published is None
+    assert entry.runtime_data.loads[a_key].votes == {}
+
 
 async def test_full_rescan_shows_only_the_new_answer(
     hass: HomeAssistant, freezer: FrozenDateTimeFactory
@@ -413,9 +420,9 @@ async def test_changing_reference_starts_over(
         entry,
         {
             "reference": [
-                "entity:sensor.grid_l1",
-                "entity:sensor.grid_l2",
-                "entity:sensor.grid_l3",
+                [None, "sensor.grid_l1"],
+                [None, "sensor.grid_l2"],
+                [None, "sensor.grid_l3"],
             ],
             "meters": {},
             "cross": {"sensor.other": {"L1>L2": 5}},
@@ -434,9 +441,9 @@ async def test_changing_reference_starts_over(
     assert finder.cross == {}
     assert finder.last_run is None
     assert finder.reference == [
-        "entity:sensor.grid_l1",
-        "entity:sensor.grid_l3",
-        "entity:sensor.grid_l2",
+        [None, "sensor.grid_l1"],
+        [None, "sensor.grid_l3"],
+        [None, "sensor.grid_l2"],
     ]
 
     # The normal first run then analyses the kept history again by itself, with the new
@@ -481,20 +488,20 @@ async def test_changed_other_meter_drops_its_mapping_only(hass: HomeAssistant) -
         entry,
         {
             "reference": [
-                "entity:sensor.grid_l1",
-                "entity:sensor.grid_l2",
-                "entity:sensor.grid_l3",
+                [None, "sensor.grid_l1"],
+                [None, "sensor.grid_l2"],
+                [None, "sensor.grid_l3"],
             ],
             "meters": {
                 "sensor.inv_l1": [
-                    "entity:sensor.inv_l1",
-                    "entity:sensor.inv_l2",
-                    "entity:sensor.inv_l3",
+                    [None, "sensor.inv_l1"],
+                    [None, "sensor.inv_l2"],
+                    [None, "sensor.inv_l3"],
                 ],
                 "sensor.other_l1": [
-                    "entity:sensor.other_l1",
-                    "entity:sensor.other_l2",
-                    "entity:sensor.other_l3",
+                    [None, "sensor.other_l1"],
+                    [None, "sensor.other_l2"],
+                    [None, "sensor.other_l3"],
                 ],
             },
             "mappings": {
@@ -518,8 +525,10 @@ async def test_changed_other_meter_drops_its_mapping_only(hass: HomeAssistant) -
     assert finder.cross == {"sensor.inv_l1": {"L1>L1": 10}}
 
 
-async def test_renamed_meter_sensor_is_the_same_meter(hass: HomeAssistant) -> None:
-    """Renaming a meter's sensor does not count as another meter."""
+@pytest.mark.parametrize("configured", ["sensor.mains_l1", "sensor.grid_l1"])
+async def test_renamed_meter_sensor_is_the_same_meter(hass: HomeAssistant, configured: str) -> None:
+    """Renaming a meter's sensor does not count as another meter, whether the new name has
+    been picked in the options or the old one is still there."""
     ent_reg = er.async_get(hass)
     ids = []
     for object_id in ("grid_l1", "grid_l2", "grid_l3"):
@@ -531,11 +540,11 @@ async def test_renamed_meter_sensor_is_the_same_meter(hass: HomeAssistant) -> No
             unit_of_measurement="W",
             original_device_class="power",
         )
-        ids.append(created.id)
+        ids.append([created.id, created.entity_id])
     ent_reg.async_update_entity("sensor.grid_l1", new_entity_id="sensor.mains_l1")
     meter = {
         "name": "Meter",
-        "l1": "sensor.mains_l1",
+        "l1": configured,
         "l2": "sensor.grid_l2",
         "l3": "sensor.grid_l3",
     }
