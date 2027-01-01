@@ -132,8 +132,7 @@ def _to_watts(series: Any, scale: float) -> Any:
     if scale == 1.0:
         return series
     return an.Series(
-        (t, None if v is None else v * scale)
-        for t, v in zip(series.ts, series.values, strict=True)
+        (t, None if v is None else v * scale) for t, v in zip(series.ts, series.values, strict=True)
     )
 
 
@@ -145,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--window", type=float, help="seconds compared around a step")
     args = parser.parse_args(argv)
 
-    doc = json.loads(Path(args.diagnostics).read_text())
+    doc = json.loads(Path(args.diagnostics).read_text(encoding="utf-8"))
     options, state = _diagnostics_parts(doc)
     loads = _load_entities(doc, state)
     voltage = float(options.get("voltage", DEFAULT_VOLTAGE))
@@ -169,9 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         # Loads report W, kW or MW; the analysis works in watts.
         for entity_id in loads:
             unit = db.unit(entity_id)
-            data[entity_id] = _to_watts(
-                data[entity_id], POWER_UNITS.get(unit or "", 1.0)
-            )
+            data[entity_id] = _to_watts(data[entity_id], POWER_UNITS.get(unit or "", 1.0))
     finally:
         db.close()
 
@@ -206,8 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict = an.verdict(total)
         phase = verdict.phase or an.UNKNOWN
         print(
-            f"{entity_id}  {phase}  confidence={verdict.confidence:.2f}  "
-            f"votes={verdict.total:.0f}"
+            f"{entity_id}  {phase}  confidence={verdict.confidence:.2f}  votes={verdict.total:.0f}"
         )
     return 0
 

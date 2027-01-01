@@ -305,9 +305,7 @@ def test_replay_tool(tmp_path: Path) -> None:
     diag_path = tmp_path / "diagnostics.json"
     diag_path.write_text(json.dumps(diagnostics))
     tool = Path(__file__).resolve().parent.parent / "tools" / "replay_sqlite.py"
-    pattern = (
-        r"sensor\.dishwasher_power\s+(\S+)\s+confidence=([0-9.]+)\s+votes=(\d+)"
-    )
+    pattern = r"sensor\.dishwasher_power\s+(\S+)\s+confidence=([0-9.]+)\s+votes=(\d+)"
 
     result = subprocess.run(
         [sys.executable, str(tool), str(db_path), str(diag_path)],
