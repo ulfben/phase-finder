@@ -43,12 +43,8 @@ def draw(size: int, colours: list[tuple[int, int, int]]) -> Image.Image:
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    for name, colours in (
-        ("icon", LIGHT),
-        ("logo", LIGHT),
-        ("dark_icon", DARK),
-        ("dark_logo", DARK),
-    ):
+    # No logo files: Home Assistant shows the icon instead, and hassfest objects to copies.
+    for name, colours in (("icon", LIGHT), ("dark_icon", DARK)):
         draw(256, colours).save(OUT / f"{name}.png")
         draw(512, colours).save(OUT / f"{name}@2x.png")
 
