@@ -602,3 +602,64 @@ async def test_unload_during_run_does_not_save_or_publish(
     assert saved is None or not any(
         load.get("votes") for load in (saved.get("loads") or {}).values()
     )
+
+
+async def test_auto_off_keeps_only_included_sensors(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """With automatic discovery off, only the included loads have phase sensors."""
+    other = MockConfigEntry(domain="test")
+    other.add_to_hass(hass)
+    dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
+    for object_id, name in (
+        ("dishwasher", "Dishwasher"),
+        ("washing_machine", "Washing machine"),
+    ):
+        device = dev_reg.async_get_or_create(
+            config_entry_id=other.entry_id, identifiers={("test", object_id)}, name=name
+        )
+        ent_reg.async_get_or_create(
+            "sensor",
+            "test",
+            object_id,
+            suggested_object_id=f"{object_id}_power",
+            device_id=device.id,
+        )
+    hass.states.async_set("sensor.dishwasher_power", "0", W)
+    hass.states.async_set("sensor.washing_machine_power", "0", W)
+    await _record_history(hass, freezer)
+    options: dict = {"meters": [METER], "auto": True, "include": [], "exclude": []}
+    entry = MockConfigEntry(domain=DOMAIN, options=options)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    finder = entry.runtime_data
+    await finder.async_run()
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "L2"
+    assert hass.states.get("sensor.washing_machine_power_phase").state == "L3"
+
+    # Turn automatic discovery off, including one of the loads.
+    options = {
+        "meters": [METER],
+        "auto": False,
+        "include": ["sensor.dishwasher_power"],
+        "exclude": [],
+    }
+    hass.config_entries.async_update_entry(entry, options=options)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.dishwasher_power_phase").state == "L2"
+    assert hass.states.get("sensor.washing_machine_power_phase") is None
+    # What was learned is still saved.
+    washer_key = next(
+        k
+        for k, v in entry.runtime_data.loads.items()
+        if v.entity_id == "sensor.washing_machine_power"
+    )
+    assert entry.runtime_data.loads[washer_key].published == "L3"
+
+    # Turning it on again brings the answer back.
+    hass.config_entries.async_update_entry(entry, options={**options, "auto": True})
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.washing_machine_power_phase").state == "L3"

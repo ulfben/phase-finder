@@ -22,6 +22,7 @@ from homeassistant.helpers.storage import Store
 from . import analysis as an
 from .const import (
     CHUNK_S,
+    CONF_AUTO,
     CONF_EXCLUDE,
     CONF_HALF_LIFE_DAYS,
     CONF_INTERVAL_DAYS,
@@ -347,12 +348,14 @@ class PhaseFinder:
         self._known_keys |= keys
 
     def sensor_keys(self) -> set[str]:
-        """Loads that get a phase sensor: the active ones, plus known loads whose source still
-        exists and is not excluded (an integration that is slow to start must not lose its
-        loads' sensors)."""
+        """Loads that get a phase sensor: the active ones. With automatic discovery on, also
+        known loads whose source still exists and is not excluded (an integration that is slow
+        to start must not lose its loads' sensors). With it off, only the included loads."""
+        keys = self.active_keys()
+        if not self.options.get(CONF_AUTO, True):
+            return keys
         ent_reg = er.async_get(self.hass)
         exclude = set(self.options.get(CONF_EXCLUDE) or ())
-        keys = self.active_keys()
         for key, load in self.loads.items():
             if key in keys or load.entity_id in exclude:
                 continue
